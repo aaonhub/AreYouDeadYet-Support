@@ -1,0 +1,119 @@
+# Off-server heartbeat for the Dead Man's Switch backend (dms.aaon.pro).
+#
+# Why this lives here: every other monitor of the backend runs on the same home server as the backend itself, so a dead
+# server, dead network or full disk was invisible. GitHub's runners are outside that box. No secrets are used.
+#
+# What it does: every ~10 minutes it asks https://dms.aaon.pro/health (which answers non-200 when the alert loop is
+# stale). Two failing runs in a row = an outage. In `live` mode that run FAILS, and GitHub's own "workflow run failed"
+# notification (e-mail / GitHub mobile push to the repo owner) is the alarm; it repeats every 6 hours while the outage
+# lasts. In `shadow` mode (the default) it only writes "SHADOW: would alert" to the run log.
+#
+# Switch modes (no commit needed):  gh variable set DMS_HEARTBEAT_MODE --body live -R aaonhub/AreYouDeadYet-Support
+# Test without an outage:           gh workflow run dms-heartbeat.yml -R aaonhub/AreYouDeadYet-Support -f simulate=down
+name: dms-heartbeat
+
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+  workflow_dispatch:
+    inputs:
+      simulate:
+        description: 'down = pretend the backend did not answer (still obeys shadow/live mode)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  actions: write   # state cache + keeping this scheduled workflow enabled
+
+concurrency:
+  group: dms-heartbeat
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      URL: https://dms.aaon.pro/health
+      MODE: ${{ vars.DMS_HEARTBEAT_MODE || 'shadow' }}
+      SIMULATE: ${{ github.event.inputs.simulate }}
+      REALERT_HOURS: '6'
+    steps:
+      - name: Restore last state
+        uses: actions/cache/restore@v4
+        with:
+          path: hb-state
+          key: dms-hb-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: dms-hb-
+
+      - name: Probe and decide
+        id: probe
+        run: |
+          set -u
+          mkdir -p hb-state
+          now=$(date -u +%s)
+          down_since=0; alerted_at=0
+          [ -f hb-state/state ] && . hb-state/state
+          before="$down_since $alerted_at"
+
+          ok=0; detail=''
+          if [ "$SIMULATE" = "down" ]; then
+            detail='simulated outage (manual test run)'
+          else
+            for try in 1 2 3; do
+              code=$(curl -sS -o body.txt -w '%{http_code}' --max-time 20 "$URL" 2>err.txt) || code="000"
+              if [ "$code" = "200" ]; then ok=1; break; fi
+              detail="HTTP $code $(head -c 120 err.txt | tr '\n' ' ')"
+              echo "try $try: $detail"
+              [ "$try" -lt 3 ] && sleep 20
+            done
+          fi
+
+          alert=0
+          if [ "$ok" = 1 ]; then
+            [ "$down_since" != 0 ] && echo "::notice::recovered after $(( (now - down_since) / 60 )) min"
+            down_since=0; alerted_at=0
+          else
+            if [ "$down_since" = 0 ]; then
+              down_since=$now
+              echo "::warning::first failing run ($detail); the next failing run raises the alarm"
+            elif [ "$alerted_at" = 0 ] || [ $(( now - alerted_at )) -ge $(( REALERT_HOURS * 3600 )) ]; then
+              alert=1; alerted_at=$now
+            else
+              echo "::warning::still down since $(date -u -d @"$down_since" +%FT%TZ); alarm already raised"
+            fi
+          fi
+
+          printf 'down_since=%s\nalerted_at=%s\n' "$down_since" "$alerted_at" > hb-state/state
+          [ "$before" != "$down_since $alerted_at" ] && echo "changed=1" >> "$GITHUB_OUTPUT"
+          echo "alert=$alert" >> "$GITHUB_OUTPUT"
+          echo "msg=Dead Man's Switch backend unreachable from outside since $(date -u -d @"${down_since}" +%FT%TZ): $detail" >> "$GITHUB_OUTPUT"
+          echo "ok=$ok mode=$MODE down_since=$down_since alerted_at=$alerted_at alert=$alert"
+
+      - name: Save state (only when it changed)
+        if: steps.probe.outputs.changed == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: hb-state
+          key: dms-hb-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Keep this scheduled workflow enabled (GitHub turns schedules off after 60 quiet days)
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(date -u +%H)" = "00" ] && [ "$(date -u +%M)" -lt 13 ]; then
+            gh api -X PUT "repos/${{ github.repository }}/actions/workflows/dms-heartbeat.yml/enable" || true
+          fi
+
+      - name: Alarm
+        if: steps.probe.outputs.alert == '1'
+        env:
+          MSG: ${{ steps.probe.outputs.msg }}
+        run: |
+          if [ "$MODE" = "live" ]; then
+            echo "::error::$MSG. The home server, its network or the backend container is down: users' emergency alerts are NOT going out."
+            exit 1
+          fi
+          echo "::notice::SHADOW: would alert: $MSG"
