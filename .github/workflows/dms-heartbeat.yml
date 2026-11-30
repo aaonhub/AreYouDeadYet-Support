@@ -41,7 +41,7 @@ jobs:
       REALERT_HOURS: '6'
     steps:
       - name: Restore last state
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: hb-state
           key: dms-hb-${{ github.run_id }}-${{ github.run_attempt }}
@@ -93,10 +93,12 @@ jobs:
 
       - name: Save state (only when it changed)
         if: steps.probe.outputs.changed == '1'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: hb-state
-          key: dms-hb-${{ github.run_id }}-${{ github.run_attempt }}
+          # the key ends in -a1 when this run raised (or, in shadow, would have raised) the alarm, so the
+          # server-side watcher can count alarms from the cache list without reading run logs
+          key: dms-hb-${{ github.run_id }}-${{ github.run_attempt }}-a${{ steps.probe.outputs.alert }}
 
       - name: Keep this scheduled workflow enabled (GitHub turns schedules off after 60 quiet days)
         if: github.event_name == 'schedule'
