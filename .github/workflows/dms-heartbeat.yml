@@ -3,6 +3,10 @@
 # Why this lives here: every other monitor of the backend runs on the same home server as the backend itself, so a dead
 # server, dead network or full disk was invisible. GitHub's runners are outside that box. No secrets are used.
 #
+# Clock: GitHub's own cron is best-effort and on 2026-11-30 never fired at all for this workflow, so the Cloudflare
+# Worker dms-heartbeat-cron (account Aaonvsaaon, source ~/personal-bot/state/dms-offbox-heartbeat/worker.js) also
+# dispatches it every 10 minutes with source=cf-cron. Either clock alone is enough.
+#
 # What it does: every ~10 minutes it asks https://dms.aaon.pro/health (which answers non-200 when the alert loop is
 # stale). Two failing runs in a row = an outage. In `live` mode that run FAILS, and GitHub's own "workflow run failed"
 # notification (e-mail / GitHub mobile push to the repo owner) is the alarm; it repeats every 6 hours while the outage
@@ -11,6 +15,7 @@
 # Switch modes (no commit needed):  gh variable set DMS_HEARTBEAT_MODE --body live -R aaonhub/AreYouDeadYet-Support
 # Test without an outage:           gh workflow run dms-heartbeat.yml -R aaonhub/AreYouDeadYet-Support -f simulate=down
 name: dms-heartbeat
+run-name: dms-heartbeat ${{ inputs.source || github.event_name }}
 
 on:
   schedule:
@@ -19,6 +24,10 @@ on:
     inputs:
       simulate:
         description: 'down = pretend the backend did not answer (still obeys shadow/live mode)'
+        required: false
+        default: ''
+      source:
+        description: 'who triggered it: cf-cron = the Cloudflare Worker dms-heartbeat-cron (the reliable clock)'
         required: false
         default: ''
 
@@ -39,6 +48,7 @@ jobs:
       MODE: ${{ vars.DMS_HEARTBEAT_MODE || 'shadow' }}
       SIMULATE: ${{ github.event.inputs.simulate }}
       REALERT_HOURS: '6'
+      MIN_DOWN_MIN: '8'   # two triggers (GitHub cron + Worker) can land minutes apart: never alarm on a blip shorter than this
     steps:
       - name: Restore last state
         uses: actions/cache/restore@v6
@@ -78,6 +88,8 @@ jobs:
             if [ "$down_since" = 0 ]; then
               down_since=$now
               echo "::warning::first failing run ($detail); the next failing run raises the alarm"
+            elif [ $(( now - down_since )) -lt $(( MIN_DOWN_MIN * 60 )) ] && [ "$SIMULATE" != "down" ]; then
+              echo "::warning::still failing ($detail), down $(( (now - down_since) / 60 )) min; alarm after ${MIN_DOWN_MIN} min"
             elif [ "$alerted_at" = 0 ] || [ $(( now - alerted_at )) -ge $(( REALERT_HOURS * 3600 )) ]; then
               alert=1; alerted_at=$now
             else
@@ -101,7 +113,7 @@ jobs:
           key: dms-hb-${{ github.run_id }}-${{ github.run_attempt }}-a${{ steps.probe.outputs.alert }}
 
       - name: Keep this scheduled workflow enabled (GitHub turns schedules off after 60 quiet days)
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' || inputs.source == 'cf-cron'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
